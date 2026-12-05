@@ -2,10 +2,12 @@ import {
 	piAgentHistory,
 	piIsDeveloperHistory,
 } from "./pi-dispatch-agent-history";
+import { piOmitsTruncatedAssistant } from "./pi-dispatch-assistant-history";
 import type { PiChatHistoryModel } from "./pi-dispatch-chat-history";
-import { piOmpUserHistory } from "./pi-dispatch-omp-user";
+import { piOmpRichTextText, piOmpUserHistory } from "./pi-dispatch-omp-user";
 import { piResponsesReplayedCalls } from "./pi-dispatch-responses-replay";
 import { piToolCallWireId } from "./pi-dispatch-tool-ids";
+import { ompVersionBefore } from "./pi-harness-kind";
 
 function object(value: unknown): Record<string, unknown> | undefined {
 	return value && typeof value === "object" && !Array.isArray(value)
@@ -128,6 +130,7 @@ export function piEncodeChainTail(
 	assistant: Record<string, unknown>,
 	responseItems: readonly unknown[],
 	model: PiChatHistoryModel & { identity?: unknown },
+	ompHostVersion?: string,
 ): unknown[] | undefined {
 	const harmony = object(model.identity)?.class === "gpt-oss";
 	const text = (value: string) => {
@@ -180,6 +183,45 @@ export function piEncodeChainTail(
 	for (const value of messages) {
 		let message = object(value);
 		if (!message || message.providerPayload !== undefined) return undefined;
+		// OMP omits an interrupted assistant with no text or tool call, unless
+		// it carries request controls the next request must replay.
+		// coding-agent messages.ts, case "assistant" (v19.4.3): userInterrupted
+		// && !interruptedNext && source.content.length === 0 &&
+		// m.requestControls === undefined returns [].
+		if (
+			message.role === "assistant" &&
+			piOmitsTruncatedAssistant(message) &&
+			!(
+				message.stopReason === "aborted" &&
+				message.requestControls !== undefined
+			)
+		)
+			continue;
+		// OMP 19.4.2+ drops the persisted content text for user turns and
+		// rebuilds it from richText. The context hook tags content, so using it
+		// here would put a tag on the wire the host never sends.
+		if (
+			message.role === "user" &&
+			message.richText !== undefined &&
+			!ompVersionBefore(ompHostVersion, [19, 4, 2])
+		) {
+			const projected = piOmpRichTextText(message.richText);
+			if (projected === undefined) return undefined;
+			message = {
+				...message,
+				content:
+					typeof message.content === "string"
+						? projected
+						: [
+								{ type: "text", text: projected },
+								...(Array.isArray(message.content)
+									? message.content.filter(
+											(part) => object(part)?.type === "image",
+										)
+									: []),
+							],
+			};
+		}
 		message = piOmpUserHistory(message);
 		if (message.role === "custom" || message.role === "hookMessage") {
 			// The context hook sees the persisted custom message, before OMP turns
@@ -199,9 +241,21 @@ export function piEncodeChainTail(
 				!piIsDeveloperHistory(developer)
 			)
 				return undefined;
+			// OMP's coding-agent conversion turns an incoming IRC notice into a
+			// user row from 18.18.9 on every Responses provider (messages.ts,
+			// case "custom": ircIncoming). Earlier hosts send it as a generic
+			// custom row, which Codex encodes as developer. Other agent-attributed
+			// custom messages stay developer rows on Codex.
+			const ircIncomingAsUser =
+				message.role === "custom" &&
+				message.customType === "irc:incoming" &&
+				!ompVersionBefore(ompHostVersion, [18, 18, 9]);
 			message = {
 				...developer,
-				role: model.api === "openai-codex-responses" ? "developer" : "user",
+				role:
+					model.api === "openai-codex-responses" && !ircIncomingAsUser
+						? "developer"
+						: "user",
 			};
 		}
 		const user = message.role === "user" || message.role === "developer";

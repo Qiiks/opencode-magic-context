@@ -1,5 +1,5 @@
-import { expect, test } from "bun:test";
 import { piEncodeChainTail } from "./pi-dispatch-chain-tail";
+import { PI_OMP_STEERING_TEMPLATE } from "./pi-dispatch-omp-user";
 
 const model = {
 	api: "openai-codex-responses",
@@ -85,7 +85,10 @@ test("chain tail encoding: non-vision results use the exact omitted-image separa
 			[{ ...result, content: [...result.content, image] }],
 			assistant,
 			[call],
-			{ ...model, input: ["text"] },
+			{
+				...model,
+				input: ["text"],
+			},
 		),
 	).toEqual([
 		{
@@ -161,5 +164,141 @@ test("chain tail encoding: hidden custom notices retain each Responses provider'
 			[],
 			model,
 		),
+	).toBeUndefined();
+});
+
+const ircNotice = {
+	role: "custom",
+	customType: "irc:incoming",
+	display: false,
+	attribution: "agent",
+	content: "<irc>\nIncoming IRC message from agent `peer`:\n\nstatus\n</irc>",
+};
+
+for (const api of [
+	"openai-codex-responses",
+	"openai-responses",
+	"azure-openai-responses",
+]) {
+	for (const [version, role] of [
+		["18.18.8", api === "openai-codex-responses" ? "developer" : "user"],
+		["18.18.9", "user"],
+		[undefined, "user"],
+	] as const) {
+		test(`chain tail encoding: an incoming IRC notice is ${role} on ${api} at ${version ?? "an unreadable version"}`, () => {
+			expect(
+				piEncodeChainTail(
+					[ircNotice],
+					assistant,
+					[],
+					{ ...model, api },
+					version,
+				),
+			).toEqual([
+				{
+					role,
+					content: [{ type: "input_text", text: ircNotice.content }],
+				},
+			]);
+		});
+	}
+}
+
+test("chain tail encoding: an interrupted empty assistant is skipped like the host", () => {
+	const interrupted = {
+		role: "assistant",
+		content: [],
+		stopReason: "aborted",
+		errorMessage: "Interrupted by user",
+	};
+	expect(
+		piEncodeChainTail(
+			[result, interrupted, ircNotice],
+			assistant,
+			[call],
+			model,
+			"19.4.3",
+		),
+	).toEqual([
+		{
+			type: "function_call_output",
+			call_id: "call_1",
+			output: "first\nsecond",
+		},
+		{
+			role: "user",
+			content: [{ type: "input_text", text: ircNotice.content }],
+		},
+	]);
+});
+
+test("chain tail encoding: an interrupted assistant with request controls is kept", () => {
+	const interrupted = {
+		role: "assistant",
+		content: [],
+		stopReason: "aborted",
+		errorMessage: "Interrupted by user",
+		requestControls: { tool_removal: [] },
+	};
+	expect(
+		piEncodeChainTail([interrupted], assistant, [], model, "19.4.3"),
+	).toBeUndefined();
+});
+
+const taggedSteering = {
+	role: "user",
+	steering: true,
+	attribution: "user",
+	content: [{ type: "text", text: "§1§ change direction" }],
+	richText: ["change direction"],
+};
+const steeringEnvelope = (text: string) =>
+	PI_OMP_STEERING_TEMPLATE.replace("{{message}}", () => text).replace(
+		/\n$/,
+		"",
+	);
+
+test("chain tail encoding: 19.4.2+ steers from richText, not the tagged content text", () => {
+	expect(
+		piEncodeChainTail([taggedSteering], assistant, [], model, "19.4.3"),
+	).toEqual([
+		{
+			role: "user",
+			content: [
+				{ type: "input_text", text: steeringEnvelope("change direction") },
+			],
+		},
+	]);
+	expect(
+		piEncodeChainTail([taggedSteering], assistant, [], model, "19.4.1"),
+	).toEqual([
+		{
+			role: "user",
+			content: [
+				{ type: "input_text", text: steeringEnvelope("§1§ change direction") },
+			],
+		},
+	]);
+});
+
+test("chain tail encoding: an ordinary richText user turn also projects richText", () => {
+	const tagged = {
+		role: "user",
+		content: [{ type: "text", text: "§1§ plain" }],
+		richText: [{ type: "md", data: "plain" }],
+	};
+	expect(piEncodeChainTail([tagged], assistant, [], model, "19.4.3")).toEqual([
+		{ role: "user", content: [{ type: "input_text", text: "plain" }] },
+	]);
+});
+
+test("chain tail encoding: a richText atom the host needs to format is refused", () => {
+	const atom = {
+		role: "user",
+		content: [{ type: "text", text: "tagged" }],
+		richText: [{ type: "secret", id: "s1" }],
+	};
+	expect(
+		piEncodeChainTail([atom], assistant, [], model, "19.4.3"),
 	).toBeUndefined();
 });
